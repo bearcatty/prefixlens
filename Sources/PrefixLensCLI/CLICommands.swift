@@ -12,7 +12,7 @@ enum CLIError: Error, LocalizedError {
 }
 
 enum CLICommands {
-    static let version = "1.1.0"
+    static let version = "1.1.1"
 
     static func run(arguments: [String]) async -> Int32 {
         let args = Array(arguments.dropFirst())

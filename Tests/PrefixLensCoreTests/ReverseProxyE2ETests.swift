@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Testing
+import zlib
 @testable import PrefixLensCore
 
 @Suite("Zero-MITM Reverse Proxy E2E (Loopback Mock SSE)")
@@ -406,6 +407,181 @@ struct ReverseProxyE2ETests {
         let (data2, resp2) = try await session2.data(for: req2)
         #expect((resp2 as? HTTPURLResponse)?.statusCode == 200)
         #expect(String(decoding: data2, as: UTF8.self).contains(#""upstream":"B""#))
+    }
+
+    @Test("Fast upstream connection-refused errors never hang continuation or leak NWConnections")
+    func fastUpstreamErrorsNeverHangOrLeakConnections() async throws {
+        let tmp = try TempWorkspace()
+        let store = try TraceStore(databaseURL: tmp.file("fast-errors.sqlite"))
+
+        // Acquire and immediately close a loopback listener to guarantee a fast ECONNREFUSED port.
+        let deadUpstream = LoopbackMockUpstreamServer { _ in .json(body: Data()) }
+        let deadPort = try await deadUpstream.start()
+        deadUpstream.stop()
+
+        let proxy = ReverseProxyServer(
+            configuration: ProxyConfiguration(
+                host: "127.0.0.1",
+                port: 0,
+                providerOverrides: [.anthropic: URL(string: "http://127.0.0.1:\(deadPort)")!]
+            ),
+            store: store
+        )
+        let proxyPort = try await proxy.start()
+        defer { proxy.stop() }
+
+        let clientSession = URLSession(configuration: .ephemeral)
+        defer { clientSession.invalidateAndCancel() }
+
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for i in 0..<16 {
+                group.addTask {
+                    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(proxyPort)/anthropic/v1/messages")!)
+                    req.httpMethod = "POST"
+                    req.timeoutInterval = 5
+                    req.httpBody = Data(#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"err-\#(i)"}]}"#.utf8)
+                    let (_, resp) = try await clientSession.data(for: req)
+                    return (resp as? HTTPURLResponse)?.statusCode ?? -1
+                }
+            }
+            var count = 0
+            for try await status in group {
+                #expect(status == 502)
+                count += 1
+            }
+            #expect(count == 16)
+        }
+
+        await proxy.waitUntilIdleTraces()
+        // Allow brief socket teardown settle and assert zero leaked active connections.
+        for _ in 0..<20 {
+            if proxy.activeConnectionCount == 0 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(proxy.activeConnectionCount == 0)
+    }
+
+    @Test("Decompresses gzip and deflate request bodies for CanonicalPrompt extraction while forwarding raw bytes upstream")
+    func gzipAndDeflateRequestBodyDecompressionE2E() async throws {
+        let tmp = try TempWorkspace()
+        let store = try TraceStore(databaseURL: tmp.file("gzip-req.sqlite"))
+
+        let turnCounter = CounterBox()
+        let upstream = LoopbackMockUpstreamServer { _ in
+            let n = turnCounter.next()
+            let readTokens = n == 2 ? 0 : 1200
+            return .json(
+                status: 200,
+                body: Data(#"{"model":"claude-sonnet-4-20250514","usage":{"input_tokens":50,"cache_creation_input_tokens":1200,"cache_read_input_tokens":\#(readTokens),"output_tokens":15}}"#.utf8)
+            )
+        }
+        let upPort = try await upstream.start()
+        defer { upstream.stop() }
+
+        let proxy = ReverseProxyServer(
+            configuration: ProxyConfiguration(
+                host: "127.0.0.1",
+                port: 0,
+                providerOverrides: [.anthropic: URL(string: "http://127.0.0.1:\(upPort)")!]
+            ),
+            store: store
+        )
+        let proxyPort = try await proxy.start()
+        defer { proxy.stop() }
+
+        let largeSys = String(repeating: "Gzip-compressed agent policy prefix block. ", count: 80)
+        let json1 = try JSONSerialization.data(withJSONObject: [
+            "model": "claude-sonnet-4-20250514",
+            "system": [["type": "text", "text": largeSys + "now=2026-12-18T10:00:00Z", "cache_control": ["type": "ephemeral"]]],
+            "messages": [["role": "user", "content": "Turn 1"]]
+        ])
+        let json2 = try JSONSerialization.data(withJSONObject: [
+            "model": "claude-sonnet-4-20250514",
+            "system": [["type": "text", "text": largeSys + "now=2026-12-18T10:01:30Z", "cache_control": ["type": "ephemeral"]]],
+            "messages": [["role": "user", "content": "Turn 1"], ["role": "assistant", "content": "OK"], ["role": "user", "content": "Turn 2"]]
+        ])
+
+        let gzip1 = try #require(Self.compress(json1, windowBits: MAX_WBITS + 16))
+        let deflate2 = try #require(Self.compress(json2, windowBits: MAX_WBITS))
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        var req1 = URLRequest(url: URL(string: "http://127.0.0.1:\(proxyPort)/anthropic/v1/messages")!)
+        req1.httpMethod = "POST"
+        req1.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req1.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+        req1.setValue("gzip-session-1", forHTTPHeaderField: "x-prefixlens-session")
+        req1.httpBody = gzip1
+        let (_, resp1) = try await session.data(for: req1)
+        #expect((resp1 as? HTTPURLResponse)?.statusCode == 200)
+
+        var req2 = URLRequest(url: URL(string: "http://127.0.0.1:\(proxyPort)/anthropic/v1/messages")!)
+        req2.httpMethod = "POST"
+        req2.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req2.setValue("deflate", forHTTPHeaderField: "Content-Encoding")
+        req2.setValue("gzip-session-1", forHTTPHeaderField: "x-prefixlens-session")
+        req2.httpBody = deflate2
+        let (_, resp2) = try await session.data(for: req2)
+        #expect((resp2 as? HTTPURLResponse)?.statusCode == 200)
+
+        await proxy.waitUntilIdleTraces()
+
+        // Upstream received original compressed bytes untouched (zero-MITM)
+        #expect(upstream.capturedRequests.count == 2)
+        #expect(upstream.capturedRequests[0].body == gzip1)
+        #expect(upstream.capturedRequests[0].headers.firstValue(forCaseInsensitiveName: "content-encoding") == "gzip")
+        #expect(upstream.capturedRequests[1].body == deflate2)
+        #expect(upstream.capturedRequests[1].headers.firstValue(forCaseInsensitiveName: "content-encoding") == "deflate")
+
+        // PrefixLens decompressed both bodies for CanonicalPrompt extraction and detected timestamp drift
+        let traces = try await store.fetchTraces(ascending: true)
+        #expect(traces.count == 2)
+        #expect(traces[0].canonicalPrompt != nil)
+        #expect(traces[1].canonicalPrompt != nil)
+        #expect(traces[1].diff.rootCause == .dynamicTimestampInSystem)
+        #expect(traces[1].diff.divergentJsonPath == "system[0].text")
+    }
+
+    private static func compress(_ input: Data, windowBits: Int32) -> Data? {
+        var stream = z_stream()
+        guard deflateInit2_(
+            &stream,
+            Z_DEFAULT_COMPRESSION,
+            Z_DEFLATED,
+            windowBits,
+            8,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        ) == Z_OK else {
+            return nil
+        }
+        defer { deflateEnd(&stream) }
+
+        var output = Data()
+        let chunkSize = 16_384
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        let ok: Bool = input.withUnsafeBytes { rawIn in
+            guard let base = rawIn.bindMemory(to: Bytef.self).baseAddress else { return false }
+            stream.next_in = UnsafeMutablePointer(mutating: base)
+            stream.avail_in = uInt(input.count)
+            while true {
+                var status: Int32 = Z_OK
+                let produced: Int = buffer.withUnsafeMutableBytes { outBuf in
+                    stream.next_out = outBuf.bindMemory(to: Bytef.self).baseAddress
+                    stream.avail_out = uInt(chunkSize)
+                    status = zlib.deflate(&stream, Z_FINISH)
+                    return chunkSize - Int(stream.avail_out)
+                }
+                if produced > 0 {
+                    output.append(contentsOf: buffer[0..<produced])
+                }
+                if status == Z_STREAM_END { return true }
+                if status != Z_OK { return false }
+            }
+        }
+        return ok ? output : nil
     }
 
     private func measureFirstByteMs(url: URL, body: Data) async throws -> Double {

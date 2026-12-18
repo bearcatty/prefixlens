@@ -21,7 +21,8 @@ let package = Package(
         .target(
             name: "PrefixLensCore",
             linkerSettings: [
-                .linkedLibrary("sqlite3")
+                .linkedLibrary("sqlite3"),
+                .linkedLibrary("z")
             ]
         ),
         .executableTarget(

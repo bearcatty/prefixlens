@@ -319,6 +319,28 @@ public enum PIIRedactor {
         )
     }
 
+    /// Returns `true` if the text still contains an unredacted credential pattern (used as a runtime defense-in-depth guard before writing exports).
+    public static func containsUnredactedSecret(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        for rule in secretRules {
+            if let hint = rule.literalHint {
+                let found = rule.caseInsensitiveHint
+                    ? text.range(of: hint, options: .caseInsensitive) != nil
+                    : text.contains(hint)
+                if !found { continue }
+            }
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            if rule.regex.firstMatch(in: text, options: [], range: range) != nil {
+                // Skip already-redacted placeholders such as `Bearer [REDACTED_TOKEN]` or `x-api-key: [REDACTED_API_KEY]`.
+                let scrubbed = rule.apply(to: text)
+                if scrubbed != text {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Creates a redacted `DiagnosticBundle` ready for `.prefixlens.json` serialization.
     public static func exportBundle(from traces: [TraceRecord]) -> DiagnosticBundle {
         let redacted = traces.map(redactTrace)

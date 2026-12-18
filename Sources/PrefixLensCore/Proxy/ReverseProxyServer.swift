@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Network
 import os
+import zlib
 
 /// Security and startup errors for the zero-MITM local HTTP reverse proxy.
 public enum ReverseProxyError: Error, LocalizedError, Sendable, Equatable {
@@ -110,6 +111,132 @@ public struct ProxyConfiguration: Sendable {
     }
 }
 
+/// Decompresses `gzip` / `x-gzip` / `deflate` HTTP request bodies for offline prompt analysis
+/// while leaving upstream forwarding bytes untouched (zero-MITM).
+public enum HTTPBodyDecompressor {
+    public static let defaultMaxOutputBytes = 64 * 1024 * 1024
+
+    public static func decompressIfNeeded(
+        _ data: Data,
+        contentEncoding: String?,
+        maxOutputBytes: Int = defaultMaxOutputBytes
+    ) -> Data {
+        guard !data.isEmpty, let rawEncoding = contentEncoding?.trimmingCharacters(in: .whitespacesAndNewlines), !rawEncoding.isEmpty else {
+            return data
+        }
+
+        let encodings = rawEncoding
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && $0 != "identity" }
+
+        guard !encodings.isEmpty else { return data }
+
+        var current = data
+        // RFC 9110: Content-Encoding lists codings in the order applied; decode right-to-left.
+        for encoding in encodings.reversed() {
+            switch encoding {
+            case "gzip", "x-gzip":
+                guard let inflated = inflate(current, windowBits: MAX_WBITS + 32, maxOutputBytes: maxOutputBytes) else {
+                    return data
+                }
+                current = inflated
+            case "deflate":
+                // Try RFC 1950 zlib-wrapped deflate first, then RFC 1951 raw deflate.
+                if let inflated = inflate(current, windowBits: MAX_WBITS, maxOutputBytes: maxOutputBytes)
+                    ?? inflate(current, windowBits: -MAX_WBITS, maxOutputBytes: maxOutputBytes)
+                {
+                    current = inflated
+                } else {
+                    return data
+                }
+            default:
+                // Unknown/unsupported coding (e.g. zstd/br): return original untouched.
+                return data
+            }
+        }
+        return current
+    }
+
+    private static func inflate(_ input: Data, windowBits: Int32, maxOutputBytes: Int) -> Data? {
+        guard !input.isEmpty else { return Data() }
+
+        var stream = z_stream()
+        let initStatus = inflateInit2_(
+            &stream,
+            windowBits,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        guard initStatus == Z_OK else { return nil }
+        defer { inflateEnd(&stream) }
+
+        var output = Data()
+        output.reserveCapacity(min(maxOutputBytes, max(1024, input.count * 4)))
+        let chunkSize = 32_768
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+
+        let success: Bool = input.withUnsafeBytes { rawInput -> Bool in
+            guard let baseAddr = rawInput.bindMemory(to: Bytef.self).baseAddress else {
+                return false
+            }
+            var offset = 0
+            let totalCount = input.count
+
+            while offset < totalCount {
+                let remaining = totalCount - offset
+                let step = min(remaining, Int(uInt.max))
+                stream.next_in = UnsafeMutablePointer(mutating: baseAddr.advanced(by: offset))
+                stream.avail_in = uInt(step)
+
+                while true {
+                    var status: Int32 = Z_OK
+                    let produced: Int = buffer.withUnsafeMutableBytes { outBuf in
+                        stream.next_out = outBuf.bindMemory(to: Bytef.self).baseAddress
+                        stream.avail_out = uInt(chunkSize)
+                        status = zlib.inflate(&stream, Z_NO_FLUSH)
+                        return chunkSize - Int(stream.avail_out)
+                    }
+
+                    if produced > 0 {
+                        if output.count + produced > maxOutputBytes {
+                            return false
+                        }
+                        output.append(contentsOf: buffer[0..<produced])
+                    }
+
+                    if status == Z_STREAM_END {
+                        let consumedInChunk = step - Int(stream.avail_in)
+                        offset += consumedInChunk
+                        if offset < totalCount && windowBits == MAX_WBITS + 32 {
+                            // Support concatenated multi-member gzip streams.
+                            guard inflateReset(&stream) == Z_OK else { return false }
+                            break
+                        }
+                        return true
+                    } else if status == Z_OK {
+                        if stream.avail_out == 0 {
+                            continue
+                        }
+                        let consumedInChunk = step - Int(stream.avail_in)
+                        offset += consumedInChunk
+                        break
+                    } else if status == Z_BUF_ERROR && stream.avail_in == 0 {
+                        let consumedInChunk = step - Int(stream.avail_in)
+                        offset += consumedInChunk
+                        break
+                    } else {
+                        return false
+                    }
+                }
+            }
+            return false
+        }
+
+        return success ? output : nil
+    }
+}
+
 /// Captures timing, usage, and streaming outcome from a proxied upstream call.
 private struct StreamOutcome: Sendable {
     let statusCode: Int
@@ -164,10 +291,15 @@ private actor TraceAnalysisPipeline {
         }
 
         let headerDict = requestHeaders.dictionaryLastWins
+        let contentEncoding = requestHeaders.firstValue(forCaseInsensitiveName: "content-encoding")
+        let decodedRequestBody = HTTPBodyDecompressor.decompressIfNeeded(
+            requestBody,
+            contentEncoding: contentEncoding
+        )
         let extractedPrompt = CanonicalPromptExtractor.extract(
             provider: provider,
             requestPath: sanitizedPath,
-            body: requestBody,
+            body: decodedRequestBody,
             headers: headerDict,
             timestamp: timestamp
         )
@@ -304,6 +436,7 @@ private final class StreamTaskState: @unchecked Sendable {
         var firstChunkNano: UInt64?
         var accumulator: UsageExtractor.StreamAccumulator
         var completed = false
+        var resolvedOutcome: StreamOutcome?
         var continuation: CheckedContinuation<StreamOutcome, Never>?
     }
 
@@ -332,10 +465,30 @@ private final class StreamTaskState: @unchecked Sendable {
 
     func awaitOutcome() async -> StreamOutcome {
         await withCheckedContinuation { continuation in
-            lock.withLock { state in
+            let immediateOutcome = lock.withLock { state -> StreamOutcome? in
+                if let resolved = state.resolvedOutcome {
+                    return resolved
+                }
                 state.continuation = continuation
+                return nil
+            }
+            if let immediateOutcome {
+                continuation.resume(returning: immediateOutcome)
             }
         }
+    }
+
+    private func deliverOutcome(_ outcome: StreamOutcome) {
+        let continuation = lock.withLock { state -> CheckedContinuation<StreamOutcome, Never>? in
+            if state.resolvedOutcome != nil {
+                return nil
+            }
+            state.resolvedOutcome = outcome
+            let cont = state.continuation
+            state.continuation = nil
+            return cont
+        }
+        continuation?.resume(returning: outcome)
     }
 
     func handleResponse(_ response: URLResponse) {
@@ -459,18 +612,15 @@ private final class StreamTaskState: @unchecked Sendable {
             statusCode: Int,
             ttftMs: Double?,
             latencyMs: Double,
-            extracted: ExtractedUsage,
-            continuation: CheckedContinuation<StreamOutcome, Never>?
+            extracted: ExtractedUsage
         ) in
             if state.completed {
-                return (true, state.headersSent, false, true, state.isSSE, state.statusCode, nil, 0, ExtractedUsage(usage: .zero), nil)
+                return (true, state.headersSent, false, true, state.isSSE, state.statusCode, nil, 0, ExtractedUsage(usage: .zero))
             }
             state.completed = true
             let latencyMs = Double(endNano - startNano) / 1_000_000.0
             let ttftMs = state.firstChunkNano.map { Double($0 - startNano) / 1_000_000.0 }
             let extracted = state.accumulator.finalize(isSSE: state.isSSE)
-            let cont = state.continuation
-            state.continuation = nil
             return (
                 false,
                 state.headersSent,
@@ -480,8 +630,7 @@ private final class StreamTaskState: @unchecked Sendable {
                 state.statusCode,
                 ttftMs,
                 latencyMs,
-                extracted,
-                cont
+                extracted
             )
         }
 
@@ -506,13 +655,13 @@ private final class StreamTaskState: @unchecked Sendable {
                 )
                 sendQueue.async { [connection] in
                     connection.send(content: errPayload, completion: .contentProcessed { _ in
-                        snapshot.continuation?.resume(returning: outcome)
+                        self.deliverOutcome(outcome)
                     })
                 }
             } else {
                 // Close connection mid-stream rather than emitting an erroneous clean `0\r\n\r\n` terminator.
                 sendQueue.async {
-                    snapshot.continuation?.resume(returning: outcome)
+                    self.deliverOutcome(outcome)
                 }
             }
             return
@@ -522,13 +671,13 @@ private final class StreamTaskState: @unchecked Sendable {
             let terminator = Data("0\r\n\r\n".utf8)
             sendQueue.async { [connection] in
                 connection.send(content: terminator, completion: .contentProcessed { _ in
-                    snapshot.continuation?.resume(returning: outcome)
+                    self.deliverOutcome(outcome)
                 })
             }
         } else {
             sendQueue.async { [connection] in
                 connection.send(content: Data(), completion: .contentProcessed { _ in
-                    snapshot.continuation?.resume(returning: outcome)
+                    self.deliverOutcome(outcome)
                 })
             }
         }
@@ -692,6 +841,10 @@ public final class ReverseProxyServer: @unchecked Sendable {
         stateLock.withLock { $0.boundPort }
     }
 
+    internal var activeConnectionCount: Int {
+        stateLock.withLock { $0.activeConnections.count }
+    }
+
     /// Starts the `NWListener` on the configured interface (loopback-only by default; `0.0.0.0` only when `allowLAN == true`)
     /// and returns the actual bound port.
     @discardableResult
@@ -846,6 +999,11 @@ public final class ReverseProxyServer: @unchecked Sendable {
         }
     }
 
+    private struct ActiveConnectionTaskState {
+        var isClosed = false
+        var task: URLSessionDataTask?
+    }
+
     private func accept(_ connection: NWConnection) {
         let connID = ObjectIdentifier(connection)
         let stopped = stateLock.withLock { state -> Bool in
@@ -859,13 +1017,14 @@ public final class ReverseProxyServer: @unchecked Sendable {
         }
 
         let connQueue = DispatchQueue(label: "prefixlens.proxy.conn.\(connID.hashValue)", qos: .userInteractive)
-        let activeTaskBox = OSAllocatedUnfairLock<URLSessionDataTask?>(initialState: nil)
+        let activeTaskBox = OSAllocatedUnfairLock<ActiveConnectionTaskState>(initialState: ActiveConnectionTaskState())
         connection.stateUpdateHandler = { state in
             switch state {
             case .failed, .cancelled:
-                let task = activeTaskBox.withLock { t -> URLSessionDataTask? in
-                    let cur = t
-                    t = nil
+                let task = activeTaskBox.withLock { box -> URLSessionDataTask? in
+                    box.isClosed = true
+                    let cur = box.task
+                    box.task = nil
                     return cur
                 }
                 task?.cancel()
@@ -887,7 +1046,7 @@ public final class ReverseProxyServer: @unchecked Sendable {
     private func handleConnection(
         _ connection: NWConnection,
         connID: ObjectIdentifier,
-        activeTaskBox: OSAllocatedUnfairLock<URLSessionDataTask?>
+        activeTaskBox: OSAllocatedUnfairLock<ActiveConnectionTaskState>
     ) async {
         defer {
             _ = stateLock.withLock { $0.activeConnections.removeValue(forKey: connID) }
@@ -940,7 +1099,7 @@ public final class ReverseProxyServer: @unchecked Sendable {
     private func forwardRequest(
         _ request: ParsedHTTPRequest,
         on connection: NWConnection,
-        activeTaskBox: OSAllocatedUnfairLock<URLSessionDataTask?>
+        activeTaskBox: OSAllocatedUnfairLock<ActiveConnectionTaskState>
     ) async -> Bool {
         guard let route = router.resolve(target: request.target, headers: request.headers, body: request.body) else {
             let msg = "Unknown route '\(request.target)'. Expected /anthropic/*, /openai/*, /gemini/*, /openrouter/*, or /custom/<host>/*."
@@ -976,7 +1135,15 @@ public final class ReverseProxyServer: @unchecked Sendable {
         )
 
         let dataTask = session.dataTask(with: upstreamRequest)
-        activeTaskBox.withLock { $0 = dataTask }
+        let alreadyClosed = activeTaskBox.withLock { box -> Bool in
+            if box.isClosed { return true }
+            box.task = dataTask
+            return false
+        }
+        if alreadyClosed {
+            dataTask.cancel()
+            return false
+        }
         delegate.register(taskIdentifier: dataTask.taskIdentifier, state: streamState)
 
         let requestTimestamp = Date()
@@ -984,7 +1151,7 @@ public final class ReverseProxyServer: @unchecked Sendable {
         dataTask.resume()
 
         let outcome = await streamState.awaitOutcome()
-        activeTaskBox.withLock { $0 = nil }
+        activeTaskBox.withLock { $0.task = nil }
         delegate.unregister(taskIdentifier: dataTask.taskIdentifier)
 
         await pipeline.record(
@@ -998,8 +1165,8 @@ public final class ReverseProxyServer: @unchecked Sendable {
             alreadyTracked: true
         )
 
-        // If upstream errored mid-stream after headers were sent, close socket so client notices truncation.
-        if outcome.transportErrorDescription != nil && outcome.headersSent {
+        // If upstream errored (either 502 with Connection: close or mid-stream truncation), close socket cleanly.
+        if outcome.transportErrorDescription != nil {
             return false
         }
         return true
