@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Preserves exact HTTP header casing and ordering while enabling case-insensitive lookup.
@@ -107,6 +108,10 @@ public struct ResolvedUpstreamRoute: Sendable, Equatable {
 public struct UpstreamRouter: Sendable {
     public let defaultUpstream: URL?
     public let providerOverrides: [ProviderKind: URL]
+    /// When `true` (enforced automatically whenever `allowLAN == true`), `/custom/` routes require HTTPS
+    /// and block loopback (`127.0.0.0/8`, `::1`, `localhost`), RFC1918 private networks, CGNAT, and ULA targets
+    /// so LAN/Docker peers cannot pivot to internal or localhost services.
+    public let restrictCustomToPublicHTTPS: Bool
 
     public static let defaultBases: [ProviderKind: URL] = [
         .anthropic: URL(string: "https://api.anthropic.com")!,
@@ -115,9 +120,14 @@ public struct UpstreamRouter: Sendable {
         .openrouter: URL(string: "https://openrouter.ai/api")!
     ]
 
-    public init(defaultUpstream: URL? = nil, providerOverrides: [ProviderKind: URL] = [:]) {
+    public init(
+        defaultUpstream: URL? = nil,
+        providerOverrides: [ProviderKind: URL] = [:],
+        restrictCustomToPublicHTTPS: Bool = false
+    ) {
         self.defaultUpstream = defaultUpstream
         self.providerOverrides = providerOverrides
+        self.restrictCustomToPublicHTTPS = restrictCustomToPublicHTTPS
     }
 
     public func resolve(
@@ -209,7 +219,15 @@ public struct UpstreamRouter: Sendable {
             }
         }
 
-        guard let baseURL = URL(string: "\(scheme)://\(host)"),
+        guard !host.contains("@"),
+              let baseURL = URL(string: "\(scheme)://\(host)"),
+              let parsedHost = baseURL.host,
+              !parsedHost.isEmpty,
+              !Self.isBlockedCustomTarget(
+                scheme: scheme,
+                host: parsedHost,
+                restrictToPublicHTTPS: restrictCustomToPublicHTTPS
+              ),
               let fullURL = appendPathAndQuery(base: baseURL, subPath: subPath, query: query)
         else {
             return nil
@@ -220,6 +238,114 @@ public struct UpstreamRouter: Sendable {
             upstreamURL: fullURL,
             sanitizedPath: PIIRedactor.sanitizeRequestPath(subPath + (query.map { "?\($0)" } ?? ""))
         )
+    }
+
+    /// Evaluates whether a `/custom/` target should be rejected by the SSRF guard.
+    /// Always blocks cloud metadata & link-local/unspecified targets (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, `::`, metadata hostnames).
+    /// When `restrictToPublicHTTPS == true` (LAN / `0.0.0.0` mode), also requires `https` and blocks loopback, RFC1918, CGNAT, ULA, and `.local`.
+    public static func isBlockedCustomTarget(
+        scheme: String,
+        host: String,
+        restrictToPublicHTTPS: Bool
+    ) -> Bool {
+        let normalizedScheme = scheme.lowercased()
+        guard normalizedScheme == "http" || normalizedScheme == "https" else {
+            return true
+        }
+        if restrictToPublicHTTPS && normalizedScheme != "https" {
+            return true
+        }
+
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        if let zoneIdx = cleanHost.firstIndex(of: "%") {
+            cleanHost = String(cleanHost[..<zoneIdx])
+        }
+        if cleanHost.hasSuffix(".") {
+            cleanHost = String(cleanHost.dropLast())
+        }
+        guard !cleanHost.isEmpty else { return true }
+
+        // Always block cloud metadata hostnames.
+        if cleanHost == "metadata.google.internal"
+            || cleanHost == "metadata.goog"
+            || cleanHost == "metadata"
+            || cleanHost == "instance-data"
+        {
+            return true
+        }
+
+        if restrictToPublicHTTPS {
+            if cleanHost == "localhost"
+                || cleanHost.hasSuffix(".localhost")
+                || cleanHost.hasSuffix(".local")
+                || cleanHost.hasSuffix(".internal")
+            {
+                return true
+            }
+        }
+
+        // Check IPv4 (including octal/hex/integer forms via inet_aton).
+        var ipv4Addr = in_addr()
+        if inet_aton(cleanHost, &ipv4Addr) != 0 {
+            let ip = UInt32(bigEndian: ipv4Addr.s_addr)
+            return isBlockedIPv4(ip, blockPrivateAndLoopback: restrictToPublicHTTPS)
+        }
+
+        // Check IPv6 (including IPv4-mapped ::ffff:a.b.c.d).
+        var ipv6Addr = in6_addr()
+        if inet_pton(AF_INET6, cleanHost, &ipv6Addr) == 1 {
+            let bytes: [UInt8] = withUnsafeBytes(of: &ipv6Addr) { Array($0) }
+            guard bytes.count == 16 else { return true }
+
+            // Unspecified :: (0:0:0:0:0:0:0:0)
+            if bytes.allSatisfy({ $0 == 0 }) {
+                return true
+            }
+            // Link-local fe80::/10 (always blocked)
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
+                return true
+            }
+            // IPv4-mapped ::ffff:0:0/96
+            let isIPv4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF
+            if isIPv4Mapped {
+                let mappedIP = (UInt32(bytes[12]) << 24)
+                    | (UInt32(bytes[13]) << 16)
+                    | (UInt32(bytes[14]) << 8)
+                    | UInt32(bytes[15])
+                return isBlockedIPv4(mappedIP, blockPrivateAndLoopback: restrictToPublicHTTPS)
+            }
+
+            if restrictToPublicHTTPS {
+                // Loopback ::1
+                let isLoopback = bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1
+                if isLoopback { return true }
+                // Unique Local Address fc00::/7
+                if (bytes[0] & 0xFE) == 0xFC { return true }
+            }
+        }
+
+        return false
+    }
+
+    private static func isBlockedIPv4(_ ip: UInt32, blockPrivateAndLoopback: Bool) -> Bool {
+        let a = (ip >> 24) & 0xFF
+        let b = (ip >> 16) & 0xFF
+
+        // Always block 0.0.0.0/8 ("this network") and 169.254.0.0/16 (link-local / cloud IMDS metadata)
+        if a == 0 { return true }
+        if a == 169 && b == 254 { return true }
+
+        if blockPrivateAndLoopback {
+            if a == 127 { return true }                          // 127.0.0.0/8 loopback
+            if a == 10 { return true }                           // 10.0.0.0/8 RFC1918
+            if a == 172 && (16...31).contains(b) { return true } // 172.16.0.0/12 RFC1918
+            if a == 192 && b == 168 { return true }              // 192.168.0.0/16 RFC1918
+            if a == 100 && (64...127).contains(b) { return true } // 100.64.0.0/10 CGNAT
+        }
+        return false
     }
 
     private func inferProvider(path: String, headers: RawHTTPHeaders, body: Data) -> ProviderKind {
@@ -277,13 +403,17 @@ public struct UpstreamRouter: Sendable {
 
 /// Incremental HTTP/1.1 request parser supporting keep-alive pipelines, `Content-Length`, and chunked transfer bodies.
 public struct HTTPRequestParser: Sendable {
+    public static let defaultMaxBodyBytes: Int = 64 * 1024 * 1024 // 64 MiB hard cap
+
     public enum ParseState: Sendable {
         case needMoreData
         case expect100Continue
         case complete(ParsedHTTPRequest)
+        case payloadTooLarge(String)
         case invalid(String)
     }
 
+    public let maxBodyBytes: Int
     private var buffer = Data()
     private var headerLength: Int?
     private var method: String = ""
@@ -295,7 +425,9 @@ public struct HTTPRequestParser: Sendable {
     private var sent100Continue: Bool = false
     private var shouldClose: Bool = false
 
-    public init() {}
+    public init(maxBodyBytes: Int = defaultMaxBodyBytes) {
+        self.maxBodyBytes = max(1, maxBodyBytes)
+    }
 
     public mutating func append(_ chunk: Data) {
         if !chunk.isEmpty {
@@ -345,7 +477,14 @@ public struct HTTPRequestParser: Sendable {
 
             let te = headers.firstValue(forCaseInsensitiveName: "transfer-encoding")?.lowercased() ?? ""
             self.isChunked = te.contains("chunked")
-            if !isChunked, let clStr = headers.firstValue(forCaseInsensitiveName: "content-length"), let cl = Int(clStr), cl >= 0 {
+            if !isChunked, let clStr = headers.firstValue(forCaseInsensitiveName: "content-length") {
+                let trimmedCL = clStr.trimmingCharacters(in: .whitespaces)
+                guard let cl = Int(trimmedCL), cl >= 0 else {
+                    return .invalid("Invalid Content-Length header: \(clStr)")
+                }
+                if cl > maxBodyBytes {
+                    return .payloadTooLarge("Request Content-Length \(cl) bytes exceeds maximum allowed \(maxBodyBytes) bytes")
+                }
                 self.contentLength = cl
             } else {
                 self.contentLength = nil
@@ -373,7 +512,12 @@ public struct HTTPRequestParser: Sendable {
         if isChunked {
             switch parseChunkedBody() {
             case .incomplete:
+                if buffer.count > maxBodyBytes + 64 * 1024 {
+                    return .payloadTooLarge("Chunked request buffer exceeds maximum allowed \(maxBodyBytes) bytes")
+                }
                 return .needMoreData
+            case .payloadTooLarge(let msg):
+                return .payloadTooLarge(msg)
             case .error(let msg):
                 return .invalid(msg)
             case .complete(let body):
@@ -391,6 +535,9 @@ public struct HTTPRequestParser: Sendable {
         }
 
         let expectedLen = contentLength ?? 0
+        if expectedLen > maxBodyBytes {
+            return .payloadTooLarge("Request Content-Length \(expectedLen) bytes exceeds maximum allowed \(maxBodyBytes) bytes")
+        }
         if buffer.count < expectedLen {
             return .needMoreData
         }
@@ -431,6 +578,7 @@ public struct HTTPRequestParser: Sendable {
     private enum ChunkParseResult {
         case incomplete
         case complete(Data)
+        case payloadTooLarge(String)
         case error(String)
     }
 
@@ -449,6 +597,9 @@ public struct HTTPRequestParser: Sendable {
                 .trimmingCharacters(in: .whitespaces)
             guard let chunkSize = Int(sizeStr, radix: 16), chunkSize >= 0 else {
                 return .error("Invalid HTTP chunk size: \(sizeStr)")
+            }
+            if chunkSize > maxBodyBytes || assembled.count > maxBodyBytes - chunkSize {
+                return .payloadTooLarge("Chunked request body exceeds maximum allowed \(maxBodyBytes) bytes")
             }
             cursor = lineEnd.upperBound
 

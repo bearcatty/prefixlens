@@ -543,6 +543,67 @@ struct ReverseProxyE2ETests {
         #expect(traces[1].diff.divergentJsonPath == "system[0].text")
     }
 
+    @Test("Proxy returns 403 for SSRF /custom/ targets in LAN mode and 413 for oversized Content-Length")
+    func ssrfAndOversizedPayloadE2E() async throws {
+        let tmp = try TempWorkspace()
+        let store = try TraceStore(databaseURL: tmp.file("sec-e2e.sqlite"))
+
+        let lanProxy = ReverseProxyServer(
+            configuration: ProxyConfiguration(host: "0.0.0.0", port: 0, allowLAN: true),
+            store: store,
+            allowLAN: true
+        )
+        let lanPort = try await lanProxy.start()
+        defer { lanProxy.stop() }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        // 1. LAN mode blocks /custom/ pivot to loopback & cloud IMDS with 403
+        for path in ["/custom/http/127.0.0.1:11434/api/chat", "/custom/http/169.254.169.254/latest/meta-data/"] {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(lanPort)\(path)")!)
+            req.httpMethod = "GET"
+            let (_, resp) = try await session.data(for: req)
+            #expect((resp as? HTTPURLResponse)?.statusCode == 403)
+        }
+
+        // 2. Oversized Content-Length returns 413 Payload Too Large over raw TCP
+        let rawStatus = try await Self.sendRawHTTPAndReadStatusLine(
+            port: lanPort,
+            rawRequest: "POST /anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(lanPort)\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n"
+        )
+        #expect(rawStatus.contains("413 Payload Too Large"))
+    }
+
+    private static func sendRawHTTPAndReadStatusLine(port: UInt16, rawRequest: String) async throws -> String {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        defer { close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+
+        let connectRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(connectRes == 0)
+
+        let bytes = Array(rawRequest.utf8)
+        _ = bytes.withUnsafeBytes { ptr in
+            send(fd, ptr.baseAddress, ptr.count, 0)
+        }
+
+        var buf = [UInt8](repeating: 0, count: 512)
+        let n = recv(fd, &buf, buf.count, 0)
+        guard n > 0 else { return "" }
+        return String(decoding: buf[0..<n], as: UTF8.self)
+    }
+
     private static func compress(_ input: Data, windowBits: Int32) -> Data? {
         var stream = z_stream()
         guard deflateInit2_(

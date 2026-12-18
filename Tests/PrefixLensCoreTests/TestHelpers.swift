@@ -121,7 +121,7 @@ final class LoopbackMockUpstreamServer: @unchecked Sendable {
                         break loop
                     case .expect100Continue:
                         await self.send(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), on: conn)
-                    case .invalid:
+                    case .invalid, .payloadTooLarge:
                         return
                     case .needMoreData:
                         guard let chunk = await self.receive(on: conn), !chunk.isEmpty else { return }

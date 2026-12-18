@@ -712,6 +712,7 @@ private final class StreamTaskState: @unchecked Sendable {
         case 403: return "Forbidden"
         case 404: return "Not Found"
         case 408: return "Request Timeout"
+        case 413: return "Payload Too Large"
         case 429: return "Too Many Requests"
         case 500: return "Internal Server Error"
         case 502: return "Bad Gateway"
@@ -818,7 +819,8 @@ public final class ReverseProxyServer: @unchecked Sendable {
         self.store = store
         self.router = UpstreamRouter(
             defaultUpstream: configuration.defaultUpstream,
-            providerOverrides: configuration.providerOverrides
+            providerOverrides: configuration.providerOverrides,
+            restrictCustomToPublicHTTPS: configuration.allowLAN
         )
         self.pipeline = TraceAnalysisPipeline(store: store, onTrace: onTrace)
 
@@ -1065,6 +1067,10 @@ public final class ReverseProxyServer: @unchecked Sendable {
                     break parseLoop
                 case .expect100Continue:
                     await sendRaw(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), on: connection)
+                case .payloadTooLarge(let errMsg):
+                    let errBytes = StreamTaskState.makeJSONErrorResponse(status: 413, message: errMsg, closeConnection: true)
+                    await sendRaw(errBytes, on: connection)
+                    break connectionLoop
                 case .invalid(let errMsg):
                     let errBytes = StreamTaskState.makeJSONErrorResponse(status: 400, message: errMsg, closeConnection: true)
                     await sendRaw(errBytes, on: connection)
@@ -1078,6 +1084,20 @@ public final class ReverseProxyServer: @unchecked Sendable {
             }
 
             guard let request = parsedRequest else { break connectionLoop }
+
+            // DNS rebinding guard: in default loopback-only mode, reject non-loopback Host headers.
+            if !configuration.allowLAN,
+               let hostHeader = request.headers.firstValue(forCaseInsensitiveName: "host"),
+               !Self.isLoopbackHostHeader(hostHeader)
+            {
+                let errData = StreamTaskState.makeJSONErrorResponse(
+                    status: 403,
+                    message: "Forbidden Host header '\(hostHeader)' in loopback-only mode.",
+                    closeConnection: true
+                )
+                await sendRaw(errData, on: connection)
+                break connectionLoop
+            }
 
             if request.target == "/_prefixlens/health" {
                 let payload = Data("{\"status\":\"ok\",\"port\":\(port)}\n".utf8)
@@ -1102,8 +1122,12 @@ public final class ReverseProxyServer: @unchecked Sendable {
         activeTaskBox: OSAllocatedUnfairLock<ActiveConnectionTaskState>
     ) async -> Bool {
         guard let route = router.resolve(target: request.target, headers: request.headers, body: request.body) else {
-            let msg = "Unknown route '\(request.target)'. Expected /anthropic/*, /openai/*, /gemini/*, /openrouter/*, or /custom/<host>/*."
-            let errData = StreamTaskState.makeJSONErrorResponse(status: 404, message: msg, closeConnection: request.shouldCloseAfterResponse)
+            let isBlockedCustom = request.target.hasPrefix("/custom/")
+            let status = isBlockedCustom ? 403 : 404
+            let msg = isBlockedCustom
+                ? "Blocked /custom/ target '\(request.target)': cloud metadata/link-local addresses are always forbidden, and private/loopback or non-HTTPS targets are blocked in LAN mode."
+                : "Unknown route '\(request.target)'. Expected /anthropic/*, /openai/*, /gemini/*, /openrouter/*, or /custom/<host>/*."
+            let errData = StreamTaskState.makeJSONErrorResponse(status: status, message: msg, closeConnection: request.shouldCloseAfterResponse)
             await sendRaw(errData, on: connection)
             return !request.shouldCloseAfterResponse
         }
@@ -1170,6 +1194,19 @@ public final class ReverseProxyServer: @unchecked Sendable {
             return false
         }
         return true
+    }
+
+    private static func isLoopbackHostHeader(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return true }
+        if host.hasPrefix("[") {
+            if let closeIdx = host.firstIndex(of: "]") {
+                host = String(host[host.index(after: host.startIndex)..<closeIdx])
+            }
+        } else if let colonIdx = host.firstIndex(of: ":") {
+            host = String(host[..<colonIdx])
+        }
+        return ProxyConfiguration.isLoopbackHost(host)
     }
 
     private func receiveChunk(from connection: NWConnection) async -> Data? {
